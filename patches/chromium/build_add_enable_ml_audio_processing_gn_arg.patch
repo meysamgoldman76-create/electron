@@ -1,0 +1,687 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Charles Kerr <charles@charleskerr.com>
+Date: Thu, 10 Dec 2026 00:54:50 -0600
+Subject: build: add enable_ml_audio_processing GN arg
+
+WebRTC's neural residual echo estimator (media/webrtc/helpers.cc) and
+voice isolation (media/webrtc/voice_isolation) rely on TFLite models
+delivered by Chrome's optimization guide (audio_process_ml_model_forwarder)
+and pull in //components/optimization_guide/core/inference:op_resolver
+and the TFLite interpreter/kernels. Embedders without Chrome's model
+delivery mechanism (such as Electron) can never run either feature.
+
+Add an enable_ml_audio_processing GN arg (defaulting to !is_fuchsia,
+preserving today's behavior on every platform including Fuchsia) and
+expose ENABLE_ML_AUDIO_PROCESSING in //media:media_buildflags. Use it to
+replace the !is_fuchsia guard on the neural residual echo estimator,
+disable IsAudioProcessMlModelUsageEnabled() and SystemInfo voice
+isolation reporting when off, and omit the ML voice isolation pipeline
+(TfLiteVoiceIsolation, BandSplit/STFT/Buffered/SpeechMask stages,
+op_resolver, pffft, and its unit/perf tests) from
+//media/webrtc/voice_isolation when disabled.
+
+Note: Unlike Cast CL 8855148 (which gates the neural residual echo
+estimator on rtc_enable_protobuf), a dedicated media arg avoids dropping
+WebRTC's AEC dumps and RTC event logs.
+
+This patch can be removed once it is upstreamed. ckerr will upstream it.
+
+diff --git a/chrome/browser/media/audio_process_ml_model_forwarder_browsertest.cc b/chrome/browser/media/audio_process_ml_model_forwarder_browsertest.cc
+index 830c261a91523ffdb3ad39d251bac0295e8a1a0f..459fe08d1b557c3a40d0b44f2334aea0b20e7067 100644
+--- a/chrome/browser/media/audio_process_ml_model_forwarder_browsertest.cc
++++ b/chrome/browser/media/audio_process_ml_model_forwarder_browsertest.cc
+@@ -29,10 +29,10 @@ class AudioProcessMlModelForwarderBrowserTest : public InProcessBrowserTest {
+ 
+ IN_PROC_BROWSER_TEST_F(AudioProcessMlModelForwarderBrowserTest,
+                        TriggerRegistrationWithOptimizationGuide) {
+-  if (!media::IsChromeWideEchoCancellationEnabled()) {
+-    // The feature is a no-op when audio processing does not run in the audio
+-    // service.
+-    GTEST_SKIP() << "Test requires Chrome-wide echo cancellation";
++  if (!media::IsAudioProcessMlModelUsageEnabled()) {
++    // The feature is a no-op when ML audio processing in the audio service is
++    // disabled.
++    GTEST_SKIP() << "Test requires audio process ML model usage";
+   }
+ 
+   // The feature activates on launching the audio service.
+diff --git a/content/browser/audio/audio_service_browsertest.cc b/content/browser/audio/audio_service_browsertest.cc
+index 993d5b970f56b58303e35bfbcd6b8e36074606fe..a360b09cfd60001f34605d0ed0bf9673552b3be0 100644
+--- a/content/browser/audio/audio_service_browsertest.cc
++++ b/content/browser/audio/audio_service_browsertest.cc
+@@ -702,6 +702,7 @@ class AudioServiceVoiceIsolationTest : public AudioServiceBrowserTestBase {
+                                      media::kWebRtcVoiceIsolationDenoiser}) {}
+ };
+ 
++#if BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ IN_PROC_BROWSER_TEST_F(AudioServiceVoiceIsolationTest,
+                        VerifyVoiceIsolationEnabled) {
+   AudioServiceOverride audio_service_override;
+@@ -808,6 +809,7 @@ IN_PROC_BROWSER_TEST_F(AudioServiceVoiceIsolationTest,
+   EXPECT_THAT(audio_service_override.audio_manager_.created_streams,
+               ElementsAre(CreatedStreamIs("default", SystemAec::kDisabled)));
+ }
++#endif  // BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ 
+ IN_PROC_BROWSER_TEST_F(AudioServiceVoiceIsolationTest,
+                        VoiceIsolationUnsupportedWithoutModelFails) {
+diff --git a/media/BUILD.gn b/media/BUILD.gn
+index f815dfe8f048f8f80ef7a1c02442fcaade45b65e..7d43e537a11473559195dffa6f648731f95f97df 100644
+--- a/media/BUILD.gn
++++ b/media/BUILD.gn
+@@ -53,6 +53,7 @@ buildflag_header("media_buildflags") {
+     "ENABLE_MEDIA_REMOTING=$enable_media_remoting",
+     "ENABLE_MEDIA_REMOTING_RPC=$enable_media_remoting_rpc",
+     "ENABLE_MEDIA_REMOTING_REDIRECTION=$enable_media_remoting_redirection",
++    "ENABLE_ML_AUDIO_PROCESSING=$enable_ml_audio_processing",
+     "ENABLE_OPENH264=$media_use_openh264",
+     "ENABLE_RUST_OPENH264=$media_use_rust_openh264",
+     "ENABLE_PASSTHROUGH_AUDIO_CODECS=$enable_passthrough_audio_codecs",
+diff --git a/media/base/media_switches.cc b/media/base/media_switches.cc
+index f819939144928852173bcd9c4b9c61b8709d6333..e574e4fc714419460a040789c1932aaeb243459b 100644
+--- a/media/base/media_switches.cc
++++ b/media/base/media_switches.cc
+@@ -1862,6 +1862,7 @@ bool IsApplicationLoopbackCaptureSupported() {
+ }
+ 
+ bool IsAudioProcessMlModelUsageEnabled() {
++#if BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+   if (!media::IsChromeWideEchoCancellationEnabled()) {
+     // The feature relies on Chrome-wide echo cancellation being enabled,
+     // because that is when the audio service has processing that may use a
+@@ -1874,6 +1875,9 @@ bool IsAudioProcessMlModelUsageEnabled() {
+   }
+ #endif
+   return base::FeatureList::IsEnabled(kWebRtcAudioNeuralResidualEchoEstimation);
++#else
++  return false;
++#endif  // BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ }
+ 
+ bool IsChromeWideEchoCancellationEnabled() {
+diff --git a/media/media_options.gni b/media/media_options.gni
+index 4d3fe9c6d1514cf9ee68e15b4a6755eec82114b5..ff399c243224b693c5e781eb85880aaa245e1f78 100644
+--- a/media/media_options.gni
++++ b/media/media_options.gni
+@@ -410,6 +410,14 @@ declare_args() {
+       (is_win || is_mac) && chrome_wide_echo_cancellation_supported
+ }
+ 
++declare_args() {
++  # Enables ML-based audio processing (WebRTC neural residual echo estimation
++  # and voice isolation), which rely on TFLite models delivered by the embedder
++  # (Chrome's optimization guide). Excluded on Fuchsia due to binary size;
++  # embedders without a model-delivery mechanism can set this to false.
++  enable_ml_audio_processing = !is_fuchsia
++}
++
+ # Do not expand this list without double-checking with OWNERS, this is a list of
+ # all targets which roll up into the //media component. It controls visibility
+ # of subcomponent targets and public_deps for //media.
+diff --git a/media/webrtc/BUILD.gn b/media/webrtc/BUILD.gn
+index f835dc8391faa0056f0b02951207dc7988235bf4..149f878397817ad448f3ffb2f4c0adabb8b36231 100644
+--- a/media/webrtc/BUILD.gn
++++ b/media/webrtc/BUILD.gn
+@@ -34,7 +34,7 @@ component("webrtc") {
+     "//third_party/webrtc_overrides:webrtc_component",
+   ]
+ 
+-  if (!is_fuchsia) {
++  if (enable_ml_audio_processing) {
+     deps += [ "//components/optimization_guide/core/inference:op_resolver" ]
+   }
+ 
+@@ -57,7 +57,7 @@ source_set("unit_tests") {
+     "//testing/gtest",
+     "//third_party/webrtc_overrides:webrtc_component",
+   ]
+-  if (chrome_wide_echo_cancellation_supported) {
++  if (chrome_wide_echo_cancellation_supported && enable_ml_audio_processing) {
+     deps += [ "//media/webrtc/voice_isolation:unit_tests" ]
+   }
+   sources = [
+@@ -69,7 +69,7 @@ source_set("unit_tests") {
+ source_set("perftests") {
+   testonly = true
+   deps = []
+-  if (chrome_wide_echo_cancellation_supported) {
++  if (chrome_wide_echo_cancellation_supported && enable_ml_audio_processing) {
+     deps += [ "//media/webrtc/voice_isolation:perftests" ]
+   }
+ }
+diff --git a/media/webrtc/helpers.cc b/media/webrtc/helpers.cc
+index 2be0defec93b90474e274d3246a6194a1b696424..b3b262a73f17a4aef178a544efa58ba5b88ade38 100644
+--- a/media/webrtc/helpers.cc
++++ b/media/webrtc/helpers.cc
+@@ -14,23 +14,25 @@
+ #include "build/build_config.h"
+ #include "build/chromecast_buildflags.h"
+ #include "media/base/media_switches.h"
++#include "media/media_buildflags.h"
+ #include "media/webrtc/webrtc_features.h"
+ #include "third_party/webrtc/api/audio/audio_processing.h"
+ #include "third_party/webrtc/api/audio/builtin_audio_processing_builder.h"
+ #include "third_party/webrtc/api/audio/echo_canceller3_config.h"
+-#include "third_party/webrtc/api/audio/neural_residual_echo_estimator_creator.h"
+-#include "third_party/webrtc/api/audio/tflite_model_handle.h"
+-#include "third_party/webrtc/api/make_ref_counted.h"
+ #include "third_party/webrtc/modules/audio_processing/aec_dump/aec_dump_factory.h"
+ #include "third_party/webrtc_overrides/environment.h"
+ 
+-#if !BUILDFLAG(IS_FUCHSIA)
++#if BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ #include "components/optimization_guide/core/tflite_op_resolver.h"  // nogncheck
++#include "third_party/webrtc/api/audio/neural_residual_echo_estimator_creator.h"
++#include "third_party/webrtc/api/audio/tflite_model_handle.h"
++#include "third_party/webrtc/api/make_ref_counted.h"
+ #endif
+ 
+ namespace media {
+ namespace {
+ 
++#if BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ class ChromeTfliteModelHandle : public webrtc::TfliteModelHandle {
+  public:
+   explicit ChromeTfliteModelHandle(scoped_refptr<media::MlModelHandle> handle)
+@@ -43,6 +45,7 @@ class ChromeTfliteModelHandle : public webrtc::TfliteModelHandle {
+  private:
+   const scoped_refptr<media::MlModelHandle> handle_;
+ };
++#endif  // BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ 
+ using Agc1Mode = webrtc::AudioProcessing::Config::GainController1::Mode;
+ 
+@@ -162,12 +165,13 @@ CreateWebRtcAudioProcessingModule(
+ 
+   webrtc::BuiltinAudioProcessingBuilder apm_builder(apm_config);
+   base::TimeDelta added_delay;
+-  std::unique_ptr<webrtc::NeuralResidualEchoEstimator> echo_estimator;
+ 
+-  // Fuchsia does not use the optimization guide.
+-  // Avoid linking the op resolver to keep Fuchsia binary size down.
++  // Avoid linking the optimization guide op resolver when ML audio processing
++  // is disabled (e.g. on Fuchsia or in embedders without a model-delivery
++  // mechanism) to keep binary size down.
+   // TODO(crbug.com/450466837): Investigate if this build guard can be avoided.
+-#if !BUILDFLAG(IS_FUCHSIA)
++#if BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
++  std::unique_ptr<webrtc::NeuralResidualEchoEstimator> echo_estimator;
+   if (residual_echo_estimator_model) {
+     if (base::FeatureList::IsEnabled(
+             features::kWebRtcNeuralResidualEchoEstimationAsyncInit)) {
+@@ -185,7 +189,8 @@ CreateWebRtcAudioProcessingModule(
+       LOG(ERROR) << "Failed to initialize neural residual echo estimator.";
+     }
+   }
+-#endif  // !BUILDFLAG(IS_FUCHSIA)
++  apm_builder.SetNeuralResidualEchoEstimator(std::move(echo_estimator));
++#endif  // BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ 
+ #if BUILDFLAG(SYSTEM_LOOPBACK_AS_AEC_REFERENCE)
+   if (settings.use_loopback_aec_reference) {
+@@ -207,7 +212,6 @@ CreateWebRtcAudioProcessingModule(
+   }
+ #endif  // BUILDFLAG(SYSTEM_LOOPBACK_AS_AEC_REFERENCE)
+ 
+-  apm_builder.SetNeuralResidualEchoEstimator(std::move(echo_estimator));
+   return {apm_builder.Build(env), added_delay};
+ }
+ }  // namespace media
+diff --git a/media/webrtc/voice_isolation/BUILD.gn b/media/webrtc/voice_isolation/BUILD.gn
+index c682d0e7801f559ed85a96646cdefcdd18a65c42..a76ccce62e06ed945e179b4e015d02da7a27396f 100644
+--- a/media/webrtc/voice_isolation/BUILD.gn
++++ b/media/webrtc/voice_isolation/BUILD.gn
+@@ -9,19 +9,7 @@ source_set("voice_isolation") {
+   visibility = [ "//media/webrtc/*" ]
+ 
+   sources = [
+-    "band_split_voice_isolation.cc",
+-    "band_split_voice_isolation.h",
+-    "buffered_voice_isolation.cc",
+-    "buffered_voice_isolation.h",
+-    "passthrough_voice_isolation.cc",
+-    "passthrough_voice_isolation.h",
+     "spectral_voice_isolation_component.h",
+-    "speech_mask_estimator.cc",
+-    "speech_mask_estimator.h",
+-    "stft_voice_isolation.cc",
+-    "stft_voice_isolation.h",
+-    "tflite_voice_isolation.cc",
+-    "tflite_voice_isolation.h",
+     "voice_isolation.cc",
+     "voice_isolation.h",
+     "voice_isolation_component.cc",
+@@ -30,18 +18,36 @@ source_set("voice_isolation") {
+ 
+   defines = [ "IS_MEDIA_WEBRTC_IMPL" ]
+ 
+-  deps = [
+-    "//third_party/tflite:buildflags",
+-    "//third_party/tflite:tflite_public_headers",
+-  ]
++  deps = []
+ 
+   public_deps = [
+     "//base",
+-    "//components/optimization_guide/core/inference:op_resolver",
+     "//media",
+-    "//third_party/pffft",
+-    "//third_party/tflite",
++    "//third_party/tflite:tflite_public_headers",
+   ]
++
++  if (enable_ml_audio_processing) {
++    sources += [
++      "band_split_voice_isolation.cc",
++      "band_split_voice_isolation.h",
++      "buffered_voice_isolation.cc",
++      "buffered_voice_isolation.h",
++      "passthrough_voice_isolation.cc",
++      "passthrough_voice_isolation.h",
++      "speech_mask_estimator.cc",
++      "speech_mask_estimator.h",
++      "stft_voice_isolation.cc",
++      "stft_voice_isolation.h",
++      "tflite_voice_isolation.cc",
++      "tflite_voice_isolation.h",
++    ]
++    deps += [ "//third_party/tflite:buildflags" ]
++    public_deps += [
++      "//components/optimization_guide/core/inference:op_resolver",
++      "//third_party/pffft",
++      "//third_party/tflite",
++    ]
++  }
+ }
+ 
+ source_set("mock_voice_isolation") {
+@@ -68,51 +74,54 @@ source_set("test_support") {
+     "//media/webrtc",
+   ]
+   public_deps = [
++    "//media:media_buildflags",
+     "//third_party/flatbuffers",
+     "//third_party/tflite",
+   ]
+   data = [ "test_model_stateful_1_2_160_2.tflite" ]
+ }
+ 
+-source_set("unit_tests") {
+-  testonly = true
+-  deps = [
+-    ":mock_voice_isolation",
+-    ":test_support",
+-    "//base/test:test_support",
+-    "//media/webrtc",
+-    "//testing/gmock",
+-    "//testing/gtest",
+-    "//third_party/flatbuffers",
+-    "//third_party/tflite",
+-  ]
+-  sources = [
+-    "band_split_voice_isolation_unittest.cc",
+-    "buffered_voice_isolation_unittest.cc",
+-    "passthrough_voice_isolation_unittest.cc",
+-    "speech_mask_estimator_unittest.cc",
+-    "stft_voice_isolation_unittest.cc",
+-    "tflite_voice_isolation_unittest.cc",
+-    "voice_isolation_unittest.cc",
+-  ]
+-}
++if (enable_ml_audio_processing) {
++  source_set("unit_tests") {
++    testonly = true
++    deps = [
++      ":mock_voice_isolation",
++      ":test_support",
++      "//base/test:test_support",
++      "//media/webrtc",
++      "//testing/gmock",
++      "//testing/gtest",
++      "//third_party/flatbuffers",
++      "//third_party/tflite",
++    ]
++    sources = [
++      "band_split_voice_isolation_unittest.cc",
++      "buffered_voice_isolation_unittest.cc",
++      "passthrough_voice_isolation_unittest.cc",
++      "speech_mask_estimator_unittest.cc",
++      "stft_voice_isolation_unittest.cc",
++      "tflite_voice_isolation_unittest.cc",
++      "voice_isolation_unittest.cc",
++    ]
++  }
+ 
+-source_set("perftests") {
+-  testonly = true
+-  sources = [ "voice_isolation_perftest.cc" ]
+-  deps = [
+-    ":test_support",
+-    "//base",
+-    "//base/test:test_support",
+-    "//media",
+-    "//media/webrtc",
+-    "//testing/gtest",
+-    "//testing/perf",
+-    "//third_party/tflite",
+-  ]
++  source_set("perftests") {
++    testonly = true
++    sources = [ "voice_isolation_perftest.cc" ]
++    deps = [
++      ":test_support",
++      "//base",
++      "//base/test:test_support",
++      "//media",
++      "//media/webrtc",
++      "//testing/gtest",
++      "//testing/perf",
++      "//third_party/tflite",
++    ]
++  }
+ }
+ 
+-if (chrome_wide_echo_cancellation_supported) {
++if (chrome_wide_echo_cancellation_supported && enable_ml_audio_processing) {
+   executable("voice_isolation_wav_tool") {
+     testonly = true
+     sources = [ "voice_isolation_wav_tool.cc" ]
+diff --git a/media/webrtc/voice_isolation/voice_isolation.cc b/media/webrtc/voice_isolation/voice_isolation.cc
+index e5aed34df12db494c772409fe447e8422b17c7ad..200b69cbaa19b54e701cc086d4976cd4e97a7751 100644
+--- a/media/webrtc/voice_isolation/voice_isolation.cc
++++ b/media/webrtc/voice_isolation/voice_isolation.cc
+@@ -11,21 +11,31 @@
+ #include "base/check_op.h"
+ #include "base/trace_event/trace_event.h"
+ #include "base/types/expected.h"
+-#include "base/types/expected_macros.h"
+ #include "media/base/audio_bus.h"
+ #include "media/base/audio_parameters.h"
+ #include "media/base/channel_layout.h"
+ #include "media/base/channel_mixer.h"
+-#include "media/webrtc/voice_isolation/band_split_voice_isolation.h"
+-#include "media/webrtc/voice_isolation/buffered_voice_isolation.h"
+-#include "media/webrtc/voice_isolation/stft_voice_isolation.h"
+-#include "media/webrtc/voice_isolation/tflite_voice_isolation.h"
++#include "media/media_buildflags.h"
+ #include "media/webrtc/voice_isolation/voice_isolation_component.h"
+ #include "third_party/tflite/src/tensorflow/lite/model_builder.h"
+ 
++#if BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
++#include "base/types/expected_macros.h"
++#include "media/webrtc/voice_isolation/band_split_voice_isolation.h"  // nogncheck
++#include "media/webrtc/voice_isolation/buffered_voice_isolation.h"    // nogncheck
++#include "media/webrtc/voice_isolation/stft_voice_isolation.h"        // nogncheck
++#include "media/webrtc/voice_isolation/tflite_voice_isolation.h"      // nogncheck
++#endif  // BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
++
+ namespace media {
+ 
+ namespace {
++constexpr size_t kVoiceIsolationFramesPerSecond =
++    VoiceIsolation::kSampleRate / VoiceIsolation::kFrameSize;
++static_assert(VoiceIsolation::kFrameSize * kVoiceIsolationFramesPerSecond ==
++              VoiceIsolation::kSampleRate);
++
++#if BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ // StftVoiceIsolation consumes one 20 ms waveform frame per two DFTs.
+ constexpr size_t kStftFrameSize =
+     BandSplitVoiceIsolation::kFrameSize / BandSplitVoiceIsolation::kNumDfts;
+@@ -36,18 +46,14 @@ constexpr size_t kStftFramesPerSecond =
+ // combines two of them into one STFT frame.
+ constexpr size_t kExternalFramesPerStftFrame =
+     BufferedVoiceIsolation::kNumBufferedFrames;
+-constexpr size_t kVoiceIsolationFramesPerSecond =
+-    kStftFramesPerSecond * kExternalFramesPerStftFrame;
+ static_assert(VoiceIsolation::kFrameSize ==
+               kStftFrameSize / kExternalFramesPerStftFrame);
+-static_assert(VoiceIsolation::kFrameSize * kVoiceIsolationFramesPerSecond ==
+-              VoiceIsolation::kSampleRate);
++static_assert(kVoiceIsolationFramesPerSecond ==
++              kStftFramesPerSecond * kExternalFramesPerStftFrame);
+ 
+ base::expected<std::unique_ptr<VoiceIsolationComponent>,
+                VoiceIsolationCreationResult>
+ CreateVoiceIsolation(const tflite::FlatBufferModel* model) {
+-  CHECK(model);
+-
+   // Create the TfLite inference component (expects two 16kHz DFTs of 160
+   // complex bins each).
+   ASSIGN_OR_RETURN(std::unique_ptr<TfLiteVoiceIsolation> tflite,
+@@ -64,6 +70,7 @@ CreateVoiceIsolation(const tflite::FlatBufferModel* model) {
+       std::make_unique<StftVoiceIsolation>(
+           std::make_unique<BandSplitVoiceIsolation>(std::move(tflite))));
+ }
++#endif  // BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ 
+ class VoiceIsolationImpl : public VoiceIsolation {
+  public:
+@@ -182,7 +189,13 @@ bool VoiceIsolation::SupportsAudioParameters(
+ base::expected<std::unique_ptr<VoiceIsolationComponent>,
+                VoiceIsolationCreationResult>
+ VoiceIsolation::CreateComponent(const tflite::FlatBufferModel* model) {
++  CHECK(model);
++#if BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+   return CreateVoiceIsolation(model);
++#else
++  return base::unexpected(
++      VoiceIsolationCreationResult::kInterpreterCreationFailed);
++#endif  // BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ }
+ 
+ std::unique_ptr<VoiceIsolation> VoiceIsolation::Create(
+diff --git a/media/webrtc/voice_isolation/voice_isolation_test_utils.cc b/media/webrtc/voice_isolation/voice_isolation_test_utils.cc
+index b41ab883eb9fddd9d87fedbc1a3e7c7bf6d16b8f..a1f07ecb2db1b372ed51e3c517371b0705cb43c4 100644
+--- a/media/webrtc/voice_isolation/voice_isolation_test_utils.cc
++++ b/media/webrtc/voice_isolation/voice_isolation_test_utils.cc
+@@ -14,22 +14,28 @@
+ #include "base/check.h"
+ #include "base/containers/span.h"
+ #include "base/files/file_path.h"
+-#include "base/numerics/safe_conversions.h"
+ #include "base/path_service.h"
+-#include "base/test/insecure_random_generator.h"
+-#include "media/webrtc/voice_isolation/stft_voice_isolation.h"
++#include "media/media_buildflags.h"
+ #include "third_party/tflite/src/tensorflow/lite/model_builder.h"
+ #include "third_party/tflite/src/tensorflow/lite/schema/schema_generated.h"
+ #include "third_party/tflite/src/tensorflow/lite/version.h"
+ 
++#if BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
++#include "base/numerics/safe_conversions.h"
++#include "base/test/insecure_random_generator.h"
++#include "media/webrtc/voice_isolation/stft_voice_isolation.h"  // nogncheck
++#endif  // BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
++
+ namespace media {
+ 
+ namespace {
+ 
+ constexpr char kTestModelFileName[] = "test_model_stateful_1_2_160_2.tflite";
+ 
++#if BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ // WindowedFft::ForwardTransform() returns two DFTs per call.
+ constexpr size_t kNumDftsPerCall = 2;
++#endif  // BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ 
+ // Shape constants and non-zero output biases of the stateless test model built
+ // by BuildStatelessTestModel(). TfLiteVoiceIsolation subtracts the zero-input
+@@ -221,6 +227,7 @@ FakeModel BuildModelWithSameInputOutputTensor(int tensor_size) {
+                                 "invalid_tensor_metadata", &buffers));
+ }
+ 
++#if BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ std::vector<std::vector<float>> MakeNoiseDfts(uint64_t seed,
+                                               size_t dft_size,
+                                               size_t num_calls) {
+@@ -238,5 +245,6 @@ std::vector<std::vector<float>> MakeNoiseDfts(uint64_t seed,
+   }
+   return dfts;
+ }
++#endif  // BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ 
+ }  // namespace media
+diff --git a/media/webrtc/voice_isolation/voice_isolation_test_utils.h b/media/webrtc/voice_isolation/voice_isolation_test_utils.h
+index a11b27465dc577bc1dc2ad46626c8a6e9788ac26..8f899f84eda609dcc82e7af748ec717c270914ef 100644
+--- a/media/webrtc/voice_isolation/voice_isolation_test_utils.h
++++ b/media/webrtc/voice_isolation/voice_isolation_test_utils.h
+@@ -10,6 +10,7 @@
+ #include <memory>
+ #include <vector>
+ 
++#include "media/media_buildflags.h"
+ #include "third_party/flatbuffers/src/include/flatbuffers/flatbuffers.h"
+ #include "third_party/tflite/src/tensorflow/lite/model_builder.h"
+ 
+@@ -52,6 +53,7 @@ FakeModel BuildBogusModel();
+ // and no operators.
+ FakeModel BuildModelWithSameInputOutputTensor(int tensor_size);
+ 
++#if BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ // Returns the input DFTs of `num_calls` consecutive calls of a component that
+ // processes two 50%-overlapping DFTs of `dft_size` floats per call, like
+ // TfLiteVoiceIsolation, for uniform white noise generated from `seed`. A
+@@ -60,6 +62,7 @@ FakeModel BuildModelWithSameInputOutputTensor(int tensor_size);
+ std::vector<std::vector<float>> MakeNoiseDfts(uint64_t seed,
+                                               size_t dft_size,
+                                               size_t num_calls);
++#endif  // BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ 
+ }  // namespace media
+ 
+diff --git a/services/audio/audio_processor_handler_unittest.cc b/services/audio/audio_processor_handler_unittest.cc
+index eeb656f28e2fc51634225edaa9740ce249bbacc0..7e6f4ff5da99f2585d4e937be2bf716616d6d943 100644
+--- a/services/audio/audio_processor_handler_unittest.cc
++++ b/services/audio/audio_processor_handler_unittest.cc
+@@ -30,6 +30,7 @@
+ #include "media/base/audio_bus.h"
+ #include "media/base/audio_parameters.h"
+ #include "media/base/media_switches.h"
++#include "media/media_buildflags.h"
+ #include "media/webrtc/ml_model_handle.h"
+ #include "media/webrtc/voice_isolation/mock_voice_isolation.h"
+ #include "media/webrtc/voice_isolation/voice_isolation.h"
+@@ -687,6 +688,7 @@ TEST_F(AudioProcessorHandlerDeathTest,
+       /*error_callback=*/base::DoNothing()));
+ }
+ 
++#if BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ TEST_F(AudioProcessorHandlerTest, VoiceIsolationHandlerMaybeCreateSuccess) {
+   MockMlModelManager model_manager;
+   EXPECT_CALL(model_manager,
+@@ -761,6 +763,7 @@ TEST_F(AudioProcessorHandlerTest,
+       [&]() { return handler->IsInitializedForTesting(); }));
+   EXPECT_TRUE(handler->IsVoiceIsolationBypassedForTesting());
+ }
++#endif  // BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ 
+ TEST_F(AudioProcessorHandlerTest,
+        VoiceIsolationHandlerDestroyWhileInitializing) {
+@@ -780,6 +783,7 @@ TEST_F(AudioProcessorHandlerTest,
+   run_loop.Run();
+ }
+ 
++#if BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ TEST_F(AudioProcessorHandlerTest,
+        VoiceIsolationHandlerAsyncStartupSuccessMetrics) {
+   base::HistogramTester histogram_tester;
+@@ -811,6 +815,7 @@ TEST_F(AudioProcessorHandlerTest,
+   histogram_tester.ExpectTotalCount(
+       "Media.Audio.Capture.VoiceIsolation.StartupDuration.Failure", 0);
+ }
++#endif  // BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ 
+ TEST_F(AudioProcessorHandlerTest,
+        VoiceIsolationHandlerAsyncStartupAbortedMetrics) {
+@@ -1253,6 +1258,7 @@ TEST_F(AudioProcessorHandlerTest,
+   audio_processor_handler->StopProcessing();
+ }
+ 
++#if BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ TEST_F(AudioProcessorHandlerTest,
+        AudioPassesThroughDuringAsyncInitializationWithDedicatedFifo) {
+   base::test::ScopedFeatureList feature_list;
+@@ -1302,6 +1308,7 @@ TEST_F(AudioProcessorHandlerTest,
+ 
+   handler->StopProcessing();
+ }
++#endif  // BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ 
+ TEST_F(AudioProcessorHandlerTest,
+        AudioProcessedOnlyWhenVoiceIsolationEnabledWithDedicatedFifo) {
+diff --git a/services/audio/input_controller_unittest.cc b/services/audio/input_controller_unittest.cc
+index 4fe7491d5e4a97897e3c57e0d634ba5eb08b4cbd..bda41fac66b1bc5358dc896b3e11d1cfd346da88 100644
+--- a/services/audio/input_controller_unittest.cc
++++ b/services/audio/input_controller_unittest.cc
+@@ -32,6 +32,7 @@
+ #include "media/base/audio_glitch_info.h"
+ #include "media/base/audio_processing.h"
+ #include "media/base/media_switches.h"
++#include "media/media_buildflags.h"
+ #if BUILDFLAG(CHROME_WIDE_ECHO_CANCELLATION)
+ #include "media/webrtc/voice_isolation/voice_isolation.h"
+ #endif
+@@ -1241,6 +1242,7 @@ TEST_F(SystemTimeInputControllerTestWithReferenceSignalProvider,
+   controller_->Close();
+ }
+ 
++#if BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ TEST_F(SystemTimeInputControllerTestWithReferenceSignalProvider,
+        VoiceIsolationEnabledInConfig) {
+   params_.Reset(params_.format(), params_.channel_layout_config(),
+@@ -1268,6 +1270,7 @@ TEST_F(SystemTimeInputControllerTestWithReferenceSignalProvider,
+ 
+   controller_->Close();
+ }
++#endif  // BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ 
+ TEST_F(SystemTimeInputControllerTestWithReferenceSignalProvider,
+        VoiceIsolationCreationFailsIfModelNotAvailable) {
+diff --git a/services/audio/public/cpp/audio_system_to_service_adapter_unittest.cc b/services/audio/public/cpp/audio_system_to_service_adapter_unittest.cc
+index 4734e6a05c8bd1b7dab9c04624c5407b9c790466..3aa074fc79df4032fd5b41e5d89bf44d29d2b40b 100644
+--- a/services/audio/public/cpp/audio_system_to_service_adapter_unittest.cc
++++ b/services/audio/public/cpp/audio_system_to_service_adapter_unittest.cc
+@@ -580,8 +580,10 @@ TEST_F(SystemInfoVoiceIsolationTest, GetInputStreamParameters_ModelAvailable) {
+           [](base::OnceClosure quit_closure,
+              const std::optional<media::AudioParameters>& returned_params) {
+             ASSERT_TRUE(returned_params.has_value());
+-            EXPECT_TRUE(returned_params->effects() &
+-                        media::AudioParameters::VOICE_ISOLATION_SUPPORTED);
++            EXPECT_EQ(static_cast<bool>(
++                          returned_params->effects() &
++                          media::AudioParameters::VOICE_ISOLATION_SUPPORTED),
++                      BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING));
+             std::move(quit_closure).Run();
+           },
+           run_loop.QuitClosure()));
+@@ -616,8 +618,10 @@ TEST_F(SystemInfoVoiceIsolationTest, GetInputDeviceInfo_ModelAvailable) {
+              const std::optional<media::AudioParameters>& returned_params,
+              const std::optional<std::string>& associated_output_device_id) {
+             ASSERT_TRUE(returned_params.has_value());
+-            EXPECT_TRUE(returned_params->effects() &
+-                        media::AudioParameters::VOICE_ISOLATION_SUPPORTED);
++            EXPECT_EQ(static_cast<bool>(
++                          returned_params->effects() &
++                          media::AudioParameters::VOICE_ISOLATION_SUPPORTED),
++                      BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING));
+             std::move(quit_closure).Run();
+           },
+           run_loop.QuitClosure()));
+diff --git a/services/audio/system_info.cc b/services/audio/system_info.cc
+index 89abc2ca1873fe648ec9b8c382eaf00713b11e1a..6cfbeb2495333c3371d2b0df74c0cdcdd2c193e5 100644
+--- a/services/audio/system_info.cc
++++ b/services/audio/system_info.cc
+@@ -38,9 +38,13 @@ std::optional<media::AudioParameters> UpdateVoiceIsolationSupport(
+ }
+ 
+ bool IsVoiceIsolationSupported(MlModelManager* ml_model_manager) {
++#if BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+   return ml_model_manager &&
+          ml_model_manager->GetModel(
+              mojom::MlModelType::kVoiceIsolationDenoiser) != nullptr;
++#else
++  return false;
++#endif  // BUILDFLAG(ENABLE_ML_AUDIO_PROCESSING)
+ }
+ #endif
+ 
